@@ -1,5 +1,5 @@
 ### Configs ###
-.json
+*.json
 
 ### Other stuff ##
 .gradle

@@ -1,0 +1,23 @@
+# Git
+.git/
+.gitignore
+
+# Scripts & binaries
+*.bat
+*.sh
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+!gradlew
+
+# Gradle & gradlew
+.gradle/
+build/
+gradlew.bat
+
+# IDEA
+.idea/
+
+# Configs & envs
+config.json
+.env
+.env.*

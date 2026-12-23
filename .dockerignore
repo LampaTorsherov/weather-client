@@ -1,23 +1,12 @@
-# Git
-.git/
-.gitignore
-
-# Scripts & binaries
-*.bat
-*.sh
-*.jar
-!gradle/wrapper/gradle-wrapper.jar
+**
 !gradlew
-
-# Gradle & gradlew
-.gradle/
-build/
-gradlew.bat
-
-# IDEA
-.idea/
-
-# Configs & envs
-config.json
-.env
-.env.*
+!gradle/
+!gradle/wrapper/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+!build.gradle
+!settings.gradle
+!gradle.lockfile
+!src/
+!src/main/
+!src/main/**

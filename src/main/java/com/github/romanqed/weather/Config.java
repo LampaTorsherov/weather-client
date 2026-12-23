@@ -32,4 +32,9 @@ public record Config(String key, long timeout) {
         }
         return new Config(System.getenv(YANDEX_API_KEY), getApiTimeout());
     }
+
+    @Override
+    public String toString() {
+        return "Config[key=<redacted>, timeout=" + timeout + "]";
+    }
 }

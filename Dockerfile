@@ -11,11 +11,10 @@ COPY gradle ./gradle
 RUN chmod +x gradlew && ./gradlew --version --no-daemon
 
 # Copy app into builder space
-COPY build.gradle settings.gradle ./
-COPY src ./src
+COPY . .
 
 # Run build with --no-daemon
-RUN GRADLE_OPTS="--enable-native-access=ALL-UNNAMED" ./gradlew shadowJar --no-daemon
+RUN GRADLE_OPTS="--enable-native-access=ALL-UNNAMED" bash ./gradlew shadowJar --no-daemon
 
 FROM eclipse-temurin:25.0.5.1_2-jdk-noble AS jre-builder
 
@@ -51,4 +50,8 @@ WORKDIR /app
 COPY --from=jre-builder /jre $JAVA_HOME
 COPY --from=jre-builder /build/weather.jar .
 
+EXPOSE 8080
+
+USER 10001:10001
 ENTRYPOINT ["java", "-jar", "weather.jar"]
+CMD ["serve"]

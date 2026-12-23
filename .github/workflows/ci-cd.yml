@@ -8,13 +8,93 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: weather-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/lampatorsherov/weather-client
+
 jobs:
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Scan Java source with Semgrep
+        run: |
+          mkdir -p reports
+          python3 -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install semgrep==1.190.0
+          "$RUNNER_TEMP/semgrep/bin/semgrep" scan \
+            --config p/java --metrics=off --error --strict \
+            --json --output reports/semgrep.json src/main/java
+
+      - name: Upload SAST result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sast-report
+          path: reports/semgrep.json
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan Git history with Gitleaks
+        run: |
+          mkdir -p reports
+          private_dir=$(mktemp -d)
+          trap 'sudo rm -rf "$private_dir"' EXIT
+          set +e
+          docker run --rm --network none \
+            -v "$PWD:/repo:ro" -v "$private_dir:/out" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb \
+            git --log-opts="--all" --redact=100 --exit-code 23 \
+            --report-format json --report-path /out/raw.json /repo \
+            > "$private_dir/scan.log" 2>&1
+          status=$?
+          set -e
+          # Never publish raw findings or scanner logs: even context can contain secrets.
+          sudo python3 - "$private_dir/raw.json" "$status" <<'PY' > reports/gitleaks.json
+          import collections, json, pathlib, sys
+          path, status = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+          findings = (json.loads(path.read_text()) or []) if path.is_file() else []
+          print(json.dumps({
+              "status": "clean" if status == 0 else "findings" if status == 23 else "scanner_error",
+              "findings": len(findings),
+              "by_rule": dict(collections.Counter(item["RuleID"] for item in findings)),
+          }, indent=2))
+          PY
+          cat reports/gitleaks.json
+          if [ "$status" -ne 0 ]; then
+            echo "Gitleaks detected secrets or could not complete its scan."
+            exit 1
+          fi
+
+      - name: Upload redacted secret-scan summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: secrets-report
+          path: reports/gitleaks.json
+
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Java 25 and cache Gradle dependencies
         uses: actions/setup-java@v5
@@ -23,8 +103,17 @@ jobs:
           java-version: '25'
           cache: gradle
 
-      - name: Build and test
-        run: bash ./gradlew --no-daemon --console=plain clean build shadowJar
+      - name: Build, run unit and integration tests, lock resolved dependencies
+        run: bash ./gradlew --no-daemon --console=plain clean build shadowJar --write-locks
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: java-test-reports
+          path: |
+            build/test-results/
+            build/reports/tests/
 
       - name: Upload executable JAR
         uses: actions/upload-artifact@v7
@@ -33,37 +122,186 @@ jobs:
           path: build/libs/weather.jar
           if-no-files-found: error
 
-  docker:
-    needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+      - name: Upload exact dependency lock
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-lock
+          path: gradle.lockfile
+          if-no-files-found: error
 
+  sca:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download dependency lock
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-lock
+          path: scan-input
+
+      - name: Scan resolved Java dependencies with Trivy
+        run: |
+          mkdir -p reports
+          docker run --rm \
+            -v "$PWD/scan-input:/input:ro" -v "$PWD/reports:/reports" \
+            ghcr.io/aquasecurity/trivy:0.75.0@sha256:9db099105405c648166e6b94155eb32f8da12673cf1f455207f7385cc9a77283 \
+            fs --scanners vuln --include-dev-deps --list-all-pkgs \
+            --format json --output /reports/trivy.json /input
+
+          python3 - <<'PY'
+          import json
+          with open("reports/trivy.json") as f:
+              results = json.load(f).get("Results") or []
+          packages = [p for r in results for p in (r.get("Packages") or [])]
+          findings = [v for r in results for v in (r.get("Vulnerabilities") or [])]
+          # Fail closed if Trivy did not actually inspect the project's dependencies.
+          names = {p["Name"] for p in packages}
+          if not any("gson" in n for n in names) or not any("junit" in n for n in names):
+              raise SystemExit("Expected Gradle dependencies not found in scan")
+          blocked = [v for v in findings if v.get("Severity") in {"HIGH", "CRITICAL"}]
+          print(f"Packages: {len(packages)}; vulnerabilities: {len(findings)}; HIGH/CRITICAL: {len(blocked)}")
+          for v in blocked:
+              print(v.get("VulnerabilityID"), v.get("PkgName"), v.get("Severity"))
+          if blocked:
+              raise SystemExit(1)
+          PY
+
+      - name: Upload SCA result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sca-report
+          path: |
+            scan-input/gradle.lockfile
+            reports/trivy.json
+
+  docker:
+    needs: [ build, sast, secrets, sca ]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      tag: ${{ steps.publish.outputs.tag }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the scanned dependency lock
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-lock
+          path: .
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Build candidate image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: End-to-end tests of candidate container
+        run: |
+          mkdir -p reports
+          python3 tests/e2e.py "$IMAGE_NAME:sha-$GITHUB_SHA" 2>&1 | tee reports/e2e.txt
+
+      - name: Upload E2E report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-report
+          path: reports/e2e.txt
+
       - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v7
+      - name: Publish the already tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: publish
+        run: |
+          tag="$IMAGE_NAME:sha-$GITHUB_SHA"
+          docker push "$tag" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -n 1)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$IMAGE_NAME@$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          printf 'Published: %s\nDigest: %s\n' "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: docker
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: weather-deploy
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v7
         with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ghcr.io/lampatorsherov/weather-client:sha-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible-venv"
+          "$RUNNER_TEMP/ansible-venv/bin/pip" install ansible-core==2.20.12
+          "$RUNNER_TEMP/ansible-venv/bin/ansible-galaxy" collection install -r ansible/requirements.yml
+          echo "$RUNNER_TEMP/ansible-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          ping: ${{ secrets.DEPLOY_HOST }}
+
+      - name: Deploy and verify idempotence
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          YANDEX_WEATHER_API_KEY: ${{ secrets.YANDEX_WEATHER_API_KEY }}
+          WEATHER_IMAGE: ${{ needs.docker.outputs.image }}
+          ANSIBLE_HOST_KEY_CHECKING: 'True'
+          ANSIBLE_NOCOLOR: '1'
+          ANSIBLE_DISPLAY_ARGS_TO_STDOUT: 'False'
+          ANSIBLE_SSH_COMMON_ARGS: '-o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15'
+        run: |
+          umask 077
+          mkdir -p ~/.ssh reports
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/deploy_key ~/.ssh/known_hosts' EXIT
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+
+          ansible-playbook -i ansible/inventory.yml --private-key ~/.ssh/deploy_key \
+            ansible/deploy.yml | tee reports/deploy-first.txt
+          ansible-playbook -i ansible/inventory.yml --private-key ~/.ssh/deploy_key \
+            ansible/deploy.yml | tee reports/deploy-second.txt
+
+          grep -E '^weather-deploy[[:space:]]*:.*changed=0[[:space:]].*unreachable=0[[:space:]].*failed=0' \
+            reports/deploy-second.txt
+          echo "Idempotence verified: changed=0 on the second deployment." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload deployment evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-reports
+          path: reports/deploy-*.txt

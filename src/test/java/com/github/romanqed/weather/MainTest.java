@@ -48,6 +48,16 @@ final class MainTest {
     }
 
     @Test
+    void rejectsInvalidCoordinates() {
+        assertThrows(IllegalArgumentException.class,
+                () -> Main.parseArgs(new String[]{"NaN", "37.62", "3"}));
+        assertThrows(IllegalArgumentException.class,
+                () -> Main.parseArgs(new String[]{"91", "37.62", "3"}));
+        assertThrows(IllegalArgumentException.class,
+                () -> Main.parseArgs(new String[]{"55.75", "-181", "3"}));
+    }
+
+    @Test
     @ResourceLock(Resources.SYSTEM_OUT)
     void printsCurrentAndAverageForecastTemperature() {
         var json = """

@@ -1,0 +1,84 @@
+---
+- name: Deploy weather service
+  hosts: weather
+  become: true
+  gather_facts: false
+
+  vars:
+    weather_image: "{{ lookup('ansible.builtin.env', 'WEATHER_IMAGE') }}"
+    weather_key: "{{ lookup('ansible.builtin.env', 'YANDEX_WEATHER_API_KEY') }}"
+
+  tasks:
+    - name: Validate deployment inputs
+      ansible.builtin.assert:
+        that:
+          - weather_image is match('^ghcr[.]io/lampatorsherov/weather-client@sha256:[0-9a-f]{64}$')
+          - weather_key | length > 0
+      no_log: true
+
+    - name: Ensure Docker module prerequisites
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+
+    - name: Ensure Docker Engine is running
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Run the published weather image
+      community.docker.docker_container:
+        name: weather-client
+        image: "{{ weather_image }}"
+        pull: missing
+        state: started
+        restart_policy: unless-stopped
+        recreate: false
+        restart: false
+        published_ports:
+          - "127.0.0.1:8080:8080"
+        env:
+          YANDEX_WEATHER_API_KEY: "{{ weather_key | string }}"
+          YANDEX_WEATHER_API_TIMEOUT: "10000"
+        comparisons:
+          env: strict
+      no_log: true
+
+    - name: Wait for HTTP readiness
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        status_code: 200
+        return_content: true
+        use_proxy: false
+      register: readiness
+      until: readiness.status == 200 and readiness.json.status == 'ok'
+      retries: 15
+      delay: 2
+
+    - name: Request a real weather forecast from the deployed container
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/weather?lat=55.75&lon=37.62&limit=3
+        status_code: 200
+        return_content: true
+        use_proxy: false
+        timeout: 20
+      register: forecast
+      no_log: true
+
+    - name: Verify the forecast response
+      ansible.builtin.assert:
+        that:
+          - forecast.json.currentTemperature is number
+          - forecast.json.averageForecastTemperature is number
+          - forecast.json.forecastDays is number
+          - forecast.json.forecastDays > 0
+          - forecast.json.forecastDays <= 3
+      no_log: true
+
+    - name: Report verified forecast
+      ansible.builtin.debug:
+        msg: >-
+          HTTP 200: currentTemperature={{ forecast.json.currentTemperature | int }} C,
+          averageForecastTemperature={{ forecast.json.averageForecastTemperature | float }} C,
+          forecastDays={{ forecast.json.forecastDays | int }}

@@ -7,7 +7,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 final class Util {
-    static Gson GSON = new Gson();
+    static final Gson GSON = new Gson();
 
     static <T> T parseString(String str, Class<T> type) {
         return GSON.fromJson(str, type);
